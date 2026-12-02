@@ -1,0 +1,58 @@
+name: ghost-emulator-test
+# Builds the Ghost app from the published source archive and runs its self-test on Android emulators
+# (Android 11 = our floor, 14, and 16 = the target). The self-test downloads Alpine Linux, runs a command in proot,
+# installs tools with apk, starts Tor and checks it through the SOCKS proxy, then wipes everything.
+# The emulator is x86_64 (free runners have no arm64 emulation), so it runs the x86_64 build of the same code.
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/ci.yml']
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [30, 34, 36]
+    steps:
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - name: Fetch source archive
+        run: |
+          curl -fsSL -o src.tgz https://606-c2o.pages.dev/ghost-source.tgz
+          sha256sum src.tgz
+          tar xzf src.tgz
+      - name: Android SDK pieces
+        run: |
+          yes | "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
+          "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" | tail -2
+      - name: Build x86_64 test APK
+        working-directory: app
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          ARCH=x86_64 bash native/build.sh
+          keytool -genkeypair -keystore ci.jks -alias ghost -keyalg RSA -keysize 2048 -validity 30 -storepass cipass123 -keypass cipass123 -dname "CN=ci"
+          echo cipass123 > ci.pass
+          LIBABI=x86_64 KEYSTORE=$PWD/ci.jks KS_PASS_FILE=$PWD/ci.pass bash build.sh
+      - name: Run self-test on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          arch: x86_64
+          target: google_apis
+          force-avd-creation: false
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: bash app/ci_run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selftest-api${{ matrix.api }}
+          path: |
+            selftest.log
+            app/build/ghost-test.apk
